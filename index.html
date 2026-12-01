@@ -892,6 +892,7 @@ body[data-view=seq] .stage{min-height:219px}
 [data-theme=dark] .seq-danger-button{background:#62404a;color:#fff0f0;border-color:#a97984}
 [data-theme=dark] .seq-danger-button:hover{background:#714854}
 @media(max-width:720px),(hover:none) and (pointer:coarse){body[data-view=seq] .seq-head-toolbar{align-items:flex-start;gap:8px}body[data-view=seq] .seq-head-actions{width:100%;display:grid;grid-template-columns:1.25fr .8fr .8fr;gap:6px}body[data-view=seq] .seq-head-button{width:100%;font-size:.75rem;padding:6px 4px;min-height:36px;gap:4px}body[data-view=seq] .seq-head-button .icon{width:14px;height:14px}}
+@media(max-width:720px),(hover:none) and (pointer:coarse){body[data-view=seq] .seq-head-actions{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:330px){body[data-view=seq] .seq-head-button{font-size:.69rem}body[data-view=seq] .seq-head-button .icon{width:12px;height:12px}}
 
 /* v23: accessible and compact sequence extensions */
@@ -1112,6 +1113,7 @@ body.performance-active{overflow:hidden!important}
 <div class="seq-head-toolbar">
 <div class="settings-title"><span class="settings-icon"><svg class="icon" aria-hidden="true"><use href="#i-seq"/></svg></span><h2 id="seqTitle">Your sequence</h2></div>
 <div class="seq-head-actions" role="group" aria-label="Sequence editing actions">
+<input id="xmlScore" type="file" accept=".xml,.musicxml,.mxl" hidden><button type="button" id="xmlSequence" class="seq-head-button" title="Import the first part in written order">MusicXML to sequence</button>
 <button type="button" class="seq-head-button seq-new-button" id="newSequence"><svg class="icon" aria-hidden="true"><use href="#i-new-sequence"/></svg><span>New Sequence</span></button>
 <button type="button" class="seq-head-button" id="undoSequence" disabled title="Undo (Ctrl+Z)" aria-label="Undo last sequence change"><svg class="icon" aria-hidden="true"><use href="#i-undo"/></svg><span>Undo</span></button>
 <button type="button" class="seq-head-button" id="redoSequence" disabled title="Redo (Ctrl+Y or Ctrl+Shift+Z)" aria-label="Redo last sequence change"><svg class="icon" aria-hidden="true"><use href="#i-redo"/></svg><span>Redo</span></button>
@@ -2455,6 +2457,131 @@ function downloadSequenceJSON() {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
   showSeqToast('Downloaded ' + filename);
 }
+// Read the conductor/first part in written measure order. Durations are quarter-note units.
+function musicXMLSequence(doc) {
+  const root = doc.documentElement;
+  if (doc.querySelector('parsererror') || !['score-partwise','score-timewise'].includes(root.localName)) throw Error('Choose a MusicXML score.');
+  const children = (node, name) => Array.from(node.children).filter(el => el.localName === name);
+  const first = (node, name) => children(node,name)[0];
+  const measures = root.localName === 'score-partwise' ? children(first(root,'part') || root,'measure') : children(root,'measure');
+  if (!measures.length) throw Error('No measures found.');
+  let meter = '4/4', divisions = 1, quarterTempo = prefs.bpm;
+  const blocks = [];
+  const units = {whole:4,half:2,quarter:1,eighth:.5,'16th':.25,'32nd':.125};
+  for (const measure of measures) {
+    const body = root.localName === 'score-timewise' ? first(measure,'part') : measure;
+    if (!body) throw Error('Missing measure part.');
+    let cursor = 0, length = 0;
+    const changes = [];
+    for (const el of body.children) {
+      const duration = Number(first(el,'duration')?.textContent || 0)/divisions;
+      if (el.localName === 'attributes') {
+        const div = first(el,'divisions');
+        if (div) { divisions = Number(div.textContent); if (!(divisions > 0)) throw Error('Invalid MusicXML divisions.'); }
+        const time = first(el,'time');
+        if (time) {
+          if (cursor || children(time,'beats').length !== 1) throw Error('Mixed meters within one measure are unsupported.');
+          const beats = first(time,'beats').textContent.split('+').reduce((n,x)=>n+Number(x),0);
+          meter = beats + '/' + first(time,'beat-type')?.textContent.trim();
+          if (!meterList.includes(meter)) throw Error('Unsupported meter ' + meter + '.');
+        }
+      } else if (el.localName === 'backup') cursor -= duration;
+      else if (el.localName === 'forward' || (el.localName === 'note' && !first(el,'chord') && !first(el,'grace'))) {
+        cursor += duration; length = Math.max(length,cursor);
+      } else if (el.localName === 'direction' || el.localName === 'sound') {
+        const sound = el.localName === 'sound' ? el : first(el,'sound');
+        let tempo = Number(sound?.getAttribute('tempo'));
+        if (!(tempo > 0)) {
+          const mark = el.querySelector('metronome');
+          if (mark) {
+            const unit = units[first(mark,'beat-unit')?.textContent.trim()];
+            const dots = children(mark,'beat-unit-dot').length;
+            tempo = Number(first(mark,'per-minute')?.textContent) * unit * (2-2**(-dots));
+          }
+        }
+        if (tempo > 0) changes.push({at:cursor + Number(first(el,'offset')?.textContent || 0)/divisions, tempo});
+      }
+    }
+    const [beats,denom] = meter.split('/').map(Number), pulse = 4/denom;
+    const counts = length > 0 ? length/pulse : beats;
+    if (!Number.isInteger(Math.round(counts*1e6)/1e6)) throw Error('Measure '+measure.getAttribute('number')+' ends between metronome clicks.');
+    let position = 0;
+    function add(end) {
+      const count = end-position;
+      if (count <= 0) return;
+      const bpm = Math.round(quarterTempo * (denom === 2 ? .5 : 1));
+      if (bpm < 30 || bpm > 300) throw Error('Tempo outside the sequencer range (30–300 BPM).');
+      let left = count;
+      while (left) {
+        const previous = blocks.at(-1);
+        const room = position === 0 && previous?.meter === meter && previous.bpm === bpm && previous.counts % beats === 0 ? 128-previous.counts : 0;
+        const limit = room || 128;
+        const take = left <= limit ? left : Math.floor(limit/beats)*beats;
+        if (room && take) previous.counts += take;
+        else blocks.push({type:'play',meter,bpm,counts:take || Math.min(left,Math.floor(128/beats)*beats),division:1});
+        const used = take || blocks.at(-1).counts;
+        left -= used; position += used;
+        if (blocks.length > 150) throw Error('This score exceeds 150 sequence blocks.');
+      }
+    }
+    for (const change of changes.sort((a,b)=>a.at-b.at)) {
+      const at = change.at/pulse;
+      if (Math.abs(at-Math.round(at)) > .000001 || at < 0 || at > counts+.000001) throw Error('A tempo change falls between metronome clicks.');
+      add(Math.round(at)); quarterTempo = change.tempo;
+    }
+    add(Math.round(counts));
+  }
+  return validSequenceBlocks(blocks);
+}
+async function readMusicScore(file) {
+  if (file.size > 12000000) throw Error('Choose a file smaller than 12 MB.');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const decode = data => new TextDecoder().decode(data);
+  const parse = data => new DOMParser().parseFromString(decode(data),'application/xml');
+  if (bytes[0] !== 80 || bytes[1] !== 75) return parse(bytes);
+  const view = new DataView(bytes.buffer), u16 = i=>view.getUint16(i,true), u32 = i=>view.getUint32(i,true);
+  let end = bytes.length-22;
+  while (end>=0 && u32(end)!==0x06054b50) end--;
+  if (end<0) throw Error('Invalid compressed MusicXML file.');
+  const entries = new Map();
+  let p = u32(end+16);
+  for(let i=0;i<u16(end+10);i++) {
+    if(u32(p)!==0x02014b50) throw Error('Invalid archive directory.');
+    const n=u16(p+28);
+    entries.set(decode(bytes.subarray(p+46,p+46+n)),{method:u16(p+10),compressed:u32(p+20),size:u32(p+24),offset:u32(p+42)});
+    p+=46+n+u16(p+30)+u16(p+32);
+  }
+  async function extract(name) {
+    const e=entries.get(name);
+    if(!e || e.size>24000000) throw Error('Missing or oversized MusicXML entry.');
+    const start=e.offset+30+u16(e.offset+26)+u16(e.offset+28);
+    const data=bytes.subarray(start,start+e.compressed);
+    if(e.method===0) return parse(data);
+    if(e.method!==8 || !window.DecompressionStream) throw Error('Export uncompressed .musicxml for this browser.');
+    const reader=new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+    const out=new Uint8Array(e.size); let used=0;
+    for (;;) { const {done,value}=await reader.read(); if(done) break; if(used+value.length>out.length){await reader.cancel();throw Error('Invalid archive size.');} out.set(value,used); used+=value.length; }
+    return parse(out);
+  }
+  const manifest=await extract('META-INF/container.xml');
+  return extract(manifest.querySelector('rootfile')?.getAttribute('full-path'));
+}
+$('xmlSequence').onclick = () => $('xmlScore').click();
+$('xmlScore').onchange = async event => {
+  const file = event.target.files[0]; event.target.value='';
+  if (!file) return;
+  try {
+    const blocks=musicXMLSequence(await readMusicScore(file));
+    if (!blocks.length) throw Error('No playable counts found.');
+    if (phase !== 'idle') stop();
+    seqList=blocks; seqSeed=blocks.length+1; seqLoop=false;
+    $('loopSequence').setAttribute('aria-checked','false');
+    activeSequenceName=file.name.replace(/\.(musicxml|xml|mxl)$/i,'').slice(0,60);
+    seqChanged(); feedback();
+    showSeqToast('Imported '+blocks.length+' section'+(blocks.length===1?'':'s')+' in written order.');
+  } catch(error) { showSeqToast('MusicXML: '+error.message,true); }
+};
+
 async function importSequenceJSON(file) {
   if (!file) return;
   if (file.size > 512000) { showSeqToast('That file is too large (max 500 KB).', true); return; }
