@@ -1068,7 +1068,7 @@ body.performance-active{overflow:hidden!important}
 <section class="settings card" aria-labelledby="settingsTitle">
 <div class="settings-title"><span class="settings-icon"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg></span><h2 id="settingsTitle">Session settings</h2></div>
 <div class="fields">
-<div class="field"><label for="meter">Time signature</label><div class="select-wrap"><svg class="icon" aria-hidden="true"><use href="#i-meter"/></svg><select id="meter"><option>2/4</option><option>3/4</option><option selected>4/4</option><option>5/4</option><option>7/4</option><option>2/2</option><option>3/2</option><option>3/8</option><option>4/8</option><option>5/8</option><option>6/8</option><option>7/8</option><option>9/8</option><option>8/8</option><option>12/8</option></select><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></div></div>
+<div class="field"><label for="meter">Time signature</label><div class="select-wrap"><svg class="icon" aria-hidden="true"><use href="#i-meter"/></svg><select id="meter"><option>2/4</option><option>3/4</option><option selected>4/4</option><option>5/4</option><option>7/4</option><option>2/2</option><option>3/2</option><option>3/8</option><option>4/8</option><option>5/8</option><option>6/8</option><option>7/8</option><option>9/8</option><option>8/8</option><option>12/8</option><option>5/16</option><option>9/16</option></select><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></div></div>
 <div class="field"><label for="division">Subdivision</label><div class="select-wrap"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg><select id="division" aria-describedby="pulseHelp"><option value="1">Quarter notes</option><option value="2">Eighth notes</option><option value="3">Triplets</option><option value="4">Sixteenth notes</option></select><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></div><span id="pulseHelp" class="sr-only"></span></div>
 <div class="field"><label for="voice">Click sound</label><div class="select-wrap"><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg><select id="voice"><option value="wood">Woodblock</option><option value="classic">Classic click</option><option value="soft">Soft beep</option></select><svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg></div></div>
 </div>
@@ -1256,11 +1256,11 @@ $('setTempoInput').addEventListener('keydown', event => {
   if (event.key === 'Enter') { event.preventDefault(); applySetTempo(); event.target.blur(); }
 });
 function beatsPerBar() { return Number(prefs.meter.split('/')[0]); }
-// At a fixed BPM, eighth-note pulses are twice as frequent as quarter-note
-// pulses. Keep 2/2 on its original half-note beat interpretation.
+// Eighth- and sixteenth-note pulses use a quarter-note BPM reference.
+// Half-note meters use BPM per half note.
 function secondsPerPulse(meter, bpm) {
   const denominator = Number(meter.split('/')[1]);
-  return (60 / bpm) * (denominator === 8 ? .5 : 1);
+  return (60 / bpm) * (denominator > 4 ? 4 / denominator : 1);
 }
 function subdivisionNames(meter) {
   const unit = Number(meter.split('/')[1]);
@@ -1277,7 +1277,7 @@ function syncDivisionLabels() {
   const notes = {2:'half notes',4:'quarter notes',8:'eighth notes',16:'sixteenth notes'};
   const names = subdivisionNames(prefs.meter);
   Array.from($('division').options).forEach((option, i) => option.textContent = names[i]);
-  $('pulseHelp').textContent = unit === 8 ? 'BPM uses a quarter-note reference: eighth-note pulses click twice as fast, with the same beat grouping.' : 'Tempo counts ' + (notes[unit] || 'beats') + ' in ' + prefs.meter + '.';
+  $('pulseHelp').textContent = unit > 4 ? 'BPM uses a quarter-note reference. Clicks count ' + notes[unit] + ' in ' + prefs.meter + '.' : 'Tempo counts ' + (notes[unit] || 'beats') + ' in ' + prefs.meter + '.';
 }
 function syncSound() {
   $('volume').value = prefs.volume;
@@ -1303,7 +1303,7 @@ function syncSwitches() {
 let phase = 'idle';
 let screenMode = '', characterMotion;
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-const mainBeats = {'3/8':[0], '4/8':[0,2], '5/8':[0,3], '6/8':[0,3], '7/8':[0,2,4], '9/8':[0,3,6], '8/8':[0,2,4,6], '12/8':[0,3,6,9]};
+const mainBeats = {'3/8':[0], '4/8':[0,2], '5/8':[0,3], '6/8':[0,3], '7/8':[0,2,4], '9/8':[0,3,6], '8/8':[0,2,4,6], '12/8':[0,3,6,9], '5/16':[0,3], '9/16':[0,3,6]};
 function practiceAccents(meter=prefs.meter) {return Array.isArray(prefs.accentPatterns[meter])?prefs.accentPatterns[meter]:[0];}
 function renderPracticeAccents() {
   const n=Number(prefs.meter.split('/')[0]); const selected=practiceAccents();
@@ -1624,7 +1624,7 @@ function scheduler() {
       }
       const effectiveBpm = waiting && seqBlock.unit === 'seconds' ? 60 : (seqOn ? seqBeatTempo(seqBlock, seqModifiers, seqCount) : prefs.tempoTrainer ? Math.max(prefs.bpm,Math.min(prefs.trainerTarget,prefs.bpm+trainerOffset)) : prefs.bpm);
       // Count-ins and timed rests remain in real seconds/quarter-note beats.
-      // Active /8 Sections click each eighth note at twice the /4 pulse rate.
+      // Active sections use the selected meter's pulse length.
       beatLength = counting ? 60/effectiveBpm : secondsPerPulse(barMeter,effectiveBpm);
       const lead = leadBeats > 0;
       const eventData = {meter:barMeter, time:nextTime, count:counting, beat:lead ? 4-leadBeats : beat, total:lead ? 4 : barLength, duration:beatLength};
@@ -1640,7 +1640,7 @@ function scheduler() {
         eventData.accel = seqModifiers.some(mod => mod.kind === 'accel') && !(waiting && seqBlock.unit === 'seconds');
         eventData.timedRest = waiting && seqBlock.unit === 'seconds';
         eventData.prog = Math.min(1, (seqCount+1)/seqBlock.counts);
-        eventData.info = '#' + (seqIdx+1) + ' · ' + (waiting ? 'rest ' + (seqCount+1) + ' of ' + seqBlock.counts + (seqBlock.unit === 'seconds' ? ' sec' : ' counts') : seqBlock.meter + ' · ' + (seqBlock.meter.endsWith('/8') ? 'eighth ' : 'beat ') + (beat+1)) + (seqModifiers.some(mod => mod.kind === 'rit') ? ' · Rit ' + Math.round(seqBeatTempo(seqBlock,seqModifiers,seqCount)) + ' BPM' : seqBlock.bpm && !(waiting && seqBlock.unit === 'seconds') ? ' · ' + seqBlock.bpm + ' BPM' : '');
+        eventData.info = '#' + (seqIdx+1) + ' · ' + (waiting ? 'rest ' + (seqCount+1) + ' of ' + seqBlock.counts + (seqBlock.unit === 'seconds' ? ' sec' : ' counts') : seqBlock.meter + ' · ' + (seqBlock.meter.endsWith('/16') ? 'sixteenth ' : seqBlock.meter.endsWith('/8') ? 'eighth ' : 'beat ') + (beat+1)) + (seqModifiers.some(mod => mod.kind === 'rit') ? ' · Rit ' + Math.round(seqBeatTempo(seqBlock,seqModifiers,seqCount)) + ' BPM' : seqBlock.bpm && !(waiting && seqBlock.unit === 'seconds') ? ' · ' + seqBlock.bpm + ' BPM' : '');
       }
       if (eventData.memorySilent) eventData.info = 'Memory Challenge · silent bar · keep counting';
       else if (seqOn && seqPlan[seqIdx]?.repeatTotal > 1) eventData.info += ' · repeat '+(seqPlan[seqIdx].repeatIndex+1)+'/'+seqPlan[seqIdx].repeatTotal;
