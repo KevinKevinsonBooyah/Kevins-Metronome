@@ -1385,13 +1385,14 @@ let timer, frame, generation = 0, visualQueue = [];
 let barMeter;
 // Sequencer state: sections in counts, plus waits in tempo counts or real seconds.
 const seqKey = 'kevins-metronome.sequence.v1';
+const maxSequenceBlocks = 256;
 const meterList = Array.from($('meter').options).map(option => option.value);
 let view = 'practice', seqOn = false, seqDone = false, seqIdx = 0, seqCount = 0, seqBlock = null, seqModifiers = [], seqLoop = false, seqPlan = [];
 let seqList = [{id:1,type:'wait',meter:'4/4',counts:4,unit:'counts',bpm:0}, {id:2,type:'play',meter:'4/4',counts:16,bpm:0}, {id:3,type:'play',meter:'12/8',counts:12,bpm:0}];
 function validSequenceBlocks(raw) {
   if (!Array.isArray(raw)) return null;
   const results = [];
-  for (const b of raw.slice(0,150)) {
+  for (const b of raw.slice(0,maxSequenceBlocks)) {
     if (!b || typeof b !== 'object') continue;
     if (b.type === 'mod') {
       // Retired Cresc., Subito, Swing, and Dropout blocks are ignored in old saved/imported sequences.
@@ -2472,7 +2473,7 @@ function musicXMLSequence(doc) {
     const body = root.localName === 'score-timewise' ? first(measure,'part') : measure;
     if (!body) throw Error('Missing measure part.');
     let cursor = 0, length = 0;
-    const changes = [];
+    const changes = [], markerNames = new Set();
     for (const el of body.children) {
       const duration = Number(first(el,'duration')?.textContent || 0)/divisions;
       if (el.localName === 'attributes') {
@@ -2489,6 +2490,17 @@ function musicXMLSequence(doc) {
       else if (el.localName === 'forward' || (el.localName === 'note' && !first(el,'chord') && !first(el,'grace'))) {
         cursor += duration; length = Math.max(length,cursor);
       } else if (el.localName === 'direction' || el.localName === 'sound') {
+        // Checkpoints seek to the start of the marked measure, preserving its beat grouping.
+        for (const type of children(el,'direction-type')) {
+          for (const mark of type.children) {
+            const name = mark.textContent.trim().replace(/\s+/g,' ');
+            if (!name) continue;
+            if (mark.localName === 'rehearsal') markerNames.add(name);
+            if (mark.localName === 'words' && /^(?:(?:[IVX]+|\d+)[.)]\s+\S|(?:movement|rehearsal|section)\s+\S|rubato\b|(?:[\w♭♯-]+\s+)*solo$|tutti$)/i.test(name)) {
+              markerNames.add(name.toLowerCase() === 'solo' ? 'Solo' : name);
+            }
+          }
+        }
         const sound = el.localName === 'sound' ? el : first(el,'sound');
         let tempo = Number(sound?.getAttribute('tempo'));
         if (!(tempo > 0)) {
@@ -2506,6 +2518,7 @@ function musicXMLSequence(doc) {
     const counts = length > 0 ? length/pulse : beats;
     if (!Number.isInteger(Math.round(counts*1e6)/1e6)) throw Error('Measure '+measure.getAttribute('number')+' ends between metronome clicks.');
     let position = 0;
+    for (const name of markerNames) blocks.push({type:'marker',name});
     function add(end) {
       const count = end-position;
       if (count <= 0) return;
@@ -2521,7 +2534,7 @@ function musicXMLSequence(doc) {
         else blocks.push({type:'play',meter,bpm,counts:take || Math.min(left,Math.floor(128/beats)*beats),division:1});
         const used = take || blocks.at(-1).counts;
         left -= used; position += used;
-        if (blocks.length > 150) throw Error('This score exceeds 150 sequence blocks.');
+        if (blocks.length > maxSequenceBlocks) throw Error('This score exceeds ' + maxSequenceBlocks + ' sequence blocks including checkpoints.');
       }
     }
     for (const change of changes.sort((a,b)=>a.at-b.at)) {
@@ -2572,13 +2585,16 @@ $('xmlScore').onchange = async event => {
   if (!file) return;
   try {
     const blocks=musicXMLSequence(await readMusicScore(file));
-    if (!blocks.length) throw Error('No playable counts found.');
+    if (!blocks.some(block => block.type === 'play')) throw Error('No playable counts found.');
     if (phase !== 'idle') stop();
     seqList=blocks; seqSeed=blocks.length+1; seqLoop=false;
     $('loopSequence').setAttribute('aria-checked','false');
     activeSequenceName=file.name.replace(/\.(musicxml|xml|mxl)$/i,'').slice(0,60);
     seqChanged(); feedback();
-    showSeqToast('Imported '+blocks.length+' section'+(blocks.length===1?'':'s')+' in written order.');
+    const checkpointCount = blocks.filter(block => block.type === 'marker').length;
+    const sectionCount = blocks.length - checkpointCount;
+    showSeqToast('Imported ' + sectionCount + ' section' + (sectionCount === 1 ? '' : 's') +
+      (checkpointCount ? ' and ' + checkpointCount + ' checkpoint' + (checkpointCount === 1 ? '' : 's') : '') + ' in written order.');
   } catch(error) { showSeqToast('MusicXML: '+error.message,true); }
 };
 
@@ -2591,7 +2607,7 @@ async function importSequenceJSON(file) {
     if (data.format && data.format !== 'kevins-metronome-sequence') throw Error('Unrecognized sequence format.');
     if (data.format && data.version !== 1) throw Error('Unsupported sequence file version.');
     const raw = data.blocks ?? data.list;
-    if (!Array.isArray(raw) || raw.length < 1 || raw.length > 150) throw Error('Expected 1–150 sequence blocks.');
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > maxSequenceBlocks) throw Error('Expected 1–' + maxSequenceBlocks + ' sequence blocks.');
     if (raw.some(b => !b || !['play','wait','mod','marker'].includes(b.type))) throw Error('The sequence has an invalid block type.');
     const parsed = validSequenceBlocks(raw);
     const removedRetired = raw.filter(b => b.type === 'mod' && ['cresc','subito','swing','dropout'].includes(b.kind)).length;
